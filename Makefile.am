@@ -207,6 +207,7 @@ libcoap_@LIBCOAP_NAME_SUFFIX@_la_SOURCES = \
   src/coap_option.c \
   src/coap_oscore.c \
   src/coap_pdu.c \
+  src/coap_quic.c \
   src/coap_proxy.c \
   src/coap_prng.c \
   src/coap_resource.c \

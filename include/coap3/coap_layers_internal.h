@@ -112,4 +112,13 @@ typedef struct {
 
 extern coap_layer_func_t coap_layers_coap[COAP_PROTO_LAST][COAP_LAYER_LAST];
 
+#ifdef COAP_WITH_NGTCP2
+/* QUIC layer placeholders, implemented by coap_quic.c. */
+ssize_t coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen);
+ssize_t coap_quic_write(coap_session_t *session, const uint8_t *data,
+                        size_t datalen);
+void coap_quic_establish(coap_session_t *session);
+void coap_quic_close(coap_session_t *session);
+#endif
+
 #endif /* COAP_LAYERS_INTERNAL_H_ */

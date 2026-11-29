@@ -122,8 +122,12 @@ coap_layer_func_t coap_layers_coap[COAP_PROTO_LAST][COAP_LAYER_LAST] = {
   }
 #endif /* COAP_DISABLE_TCP */
   ,{
-    /* COAP_PROTO_QUIC: installed by the ngtcp2 transport implementation. */
+    /* COAP_PROTO_QUIC */
+#ifdef COAP_WITH_NGTCP2
+    { coap_quic_read, coap_quic_write, coap_quic_establish, coap_quic_close }, /* SESSION */
+#else
     { NULL, NULL, NULL, NULL }, /* SESSION */
+#endif
     { NULL, NULL, NULL, NULL }, /* WS */
     { NULL, NULL, NULL, NULL }  /* TLS */
   }

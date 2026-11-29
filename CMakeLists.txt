@@ -781,6 +781,7 @@ target_sources(
           ${CMAKE_CURRENT_LIST_DIR}/src/coap_option.c
           ${CMAKE_CURRENT_LIST_DIR}/src/coap_oscore.c
           ${CMAKE_CURRENT_LIST_DIR}/src/coap_pdu.c
+          ${CMAKE_CURRENT_LIST_DIR}/src/coap_quic.c
           ${CMAKE_CURRENT_LIST_DIR}/src/coap_prng.c
           ${CMAKE_CURRENT_LIST_DIR}/src/coap_proxy.c
           ${CMAKE_CURRENT_LIST_DIR}/src/coap_resource.c
