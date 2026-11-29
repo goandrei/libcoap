@@ -120,5 +120,7 @@ ssize_t coap_quic_write(coap_session_t *session, const uint8_t *data,
 void coap_quic_establish(coap_session_t *session);
 void coap_quic_close(coap_session_t *session);
 #endif
+int coap_quic_session_init(coap_session_t *session);
+int coap_quic_start(coap_session_t *session);
 
 #endif /* COAP_LAYERS_INTERNAL_H_ */

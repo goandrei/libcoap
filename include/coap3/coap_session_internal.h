@@ -80,6 +80,10 @@ struct coap_session_t {
   int ifindex;                      /**< interface index */
   coap_socket_t sock;               /**< socket object for the session, if
                                          any */
+#ifdef COAP_WITH_NGTCP2
+  void *quic;                        /**< QUIC connection state, if any */
+  coap_str_const_t *quic_hostname;   /**< QUIC peer name to verify, if set */
+#endif /* COAP_WITH_NGTCP2 */
 #if COAP_SERVER_SUPPORT
   coap_endpoint_t *endpoint;        /**< session's endpoint */
 #endif /* COAP_SERVER_SUPPORT */

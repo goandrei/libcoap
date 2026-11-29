@@ -481,6 +481,11 @@ coap_make_session(coap_proto_t proto, coap_session_type_t type,
     coap_prng_lkd((unsigned char *)&session->tx_mid, sizeof(session->tx_mid));
   coap_prng_lkd((unsigned char *)&session->tx_rtag, sizeof(session->tx_rtag));
 
+  if (proto == COAP_PROTO_QUIC && !coap_quic_session_init(session)) {
+    coap_free_type(COAP_SESSION, session);
+    return NULL;
+  }
+
   return session;
 }
 
@@ -564,6 +569,9 @@ coap_session_mfree(coap_session_t *session) {
   coap_free_type(COAP_STRING, session->ws);
   coap_delete_str_const(session->ws_host);
 #endif /* COAP_WS_SUPPORT */
+#ifdef COAP_WITH_NGTCP2
+  coap_delete_str_const(session->quic_hostname);
+#endif /* COAP_WITH_NGTCP2 */
 }
 
 void
@@ -1316,7 +1324,11 @@ coap_session_create_client(coap_context_t *ctx,
   memcpy(&session->sock.lfunc, coap_layers_coap[proto],
          sizeof(session->sock.lfunc));
 
-  if (COAP_PROTO_NOT_RELIABLE(proto)) {
+  if (proto == COAP_PROTO_QUIC) {
+    if (!coap_netif_dgrm_connect(session, local_if, server, default_port)) {
+      goto error;
+    }
+  } else if (COAP_PROTO_NOT_RELIABLE(proto)) {
     coap_session_t *s, *rtmp;
     if (!coap_netif_dgrm_connect(session, local_if, server, default_port)) {
       goto error;
@@ -1376,6 +1388,16 @@ error:
 
 static void
 coap_session_check_connect(coap_session_t *session) {
+#ifdef COAP_WITH_NGTCP2
+  if (session->proto == COAP_PROTO_QUIC) {
+    if (!coap_quic_start(session)) {
+      coap_session_disconnected_lkd(session, COAP_NACK_TLS_FAILED);
+      return;
+    }
+    coap_ticks(&session->last_rx_tx);
+    return;
+  }
+#endif /* COAP_WITH_NGTCP2 */
   if (COAP_PROTO_NOT_RELIABLE(session->proto)) {
     session->sock.lfunc[COAP_LAYER_SESSION].l_establish(session);
   }
@@ -1822,6 +1844,18 @@ coap_new_client_session_pki_lkd(coap_context_t *ctx,
   if (!session) {
     return NULL;
   }
+
+#ifdef COAP_WITH_NGTCP2
+  if (proto == COAP_PROTO_QUIC && l_setup_data.client_sni) {
+    session->quic_hostname = coap_new_str_const(
+        (const uint8_t *)l_setup_data.client_sni,
+        strlen(l_setup_data.client_sni));
+    if (!session->quic_hostname) {
+      coap_session_release_lkd(session);
+      return NULL;
+    }
+  }
+#endif /* COAP_WITH_NGTCP2 */
 
   if (coap_dtls_is_supported() || coap_tls_is_supported()) {
     /* we know that setup_data is not NULL */
