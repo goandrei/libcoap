@@ -1,5 +1,5 @@
 /*
- * coap_quic.c -- QUIC transport integration skeleton for libcoap
+ * coap_quic.c -- QUIC transport integration for libcoap
  *
  * Copyright (C) 2026
  * SPDX-License-Identifier: BSD-2-Clause
@@ -17,11 +17,6 @@
 #include <wolfssl/ssl.h>
 #endif
 
-/*
- * QUIC data path implementation is added in the following milestones.
- * Keep protocol parsing and session creation gated until that data path is
- * available, even when the dependencies were found at configure time.
- */
 int
 coap_quic_is_supported(void) {
 #ifdef COAP_WITH_NGTCP2
@@ -29,6 +24,12 @@ coap_quic_is_supported(void) {
 #else
   return 0;
 #endif
+}
+
+/* QUIC server endpoint support is added in M3. */
+int
+coap_quic_server_is_supported(void) {
+  return 0;
 }
 
 #ifdef COAP_WITH_NGTCP2
@@ -39,19 +40,206 @@ typedef struct coap_quic_session_t {
   WOLFSSL *tls;
   ngtcp2_crypto_conn_ref conn_ref;
   uint64_t expiry;            /* next ngtcp2 timer deadline */
+  int64_t stream_id;
+  uint8_t stream_available;
   uint8_t handshake_complete;
+  uint8_t peer_stream_fin;
+  uint8_t *rx_data;
+  size_t rx_len;
+  size_t rx_offset;
+  size_t rx_cap;
+  uint8_t *tx_data;
+  uint8_t *tx_acked;
+  size_t tx_len;
+  size_t tx_cap;
+  size_t tx_acked_cap;
+  uint64_t tx_base;
+  uint64_t tx_submitted;
 } coap_quic_session_t;
+
+static int coap_quic_flush_stream(coap_session_t *session,
+                                  coap_quic_session_t *quic);
+
+static int
+coap_quic_reserve(uint8_t **data, size_t *capacity, size_t needed,
+                  size_t max_capacity) {
+  uint8_t *new_data;
+  size_t new_capacity;
+
+  if (needed <= *capacity)
+    return 1;
+  if (needed > max_capacity)
+    return 0;
+  new_capacity = *capacity ? *capacity :
+                 (max_capacity < 2048 ? max_capacity : 2048);
+  while (new_capacity < needed) {
+    if (new_capacity > max_capacity / 2) {
+      new_capacity = max_capacity;
+      break;
+    }
+    new_capacity *= 2;
+  }
+  new_data = (uint8_t *)coap_realloc_type(COAP_STRING, *data, new_capacity);
+  if (!new_data)
+    return 0;
+  *data = new_data;
+  *capacity = new_capacity;
+  return 1;
+}
+
+static int
+coap_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
+                           int64_t stream_id, uint64_t offset,
+                           const uint8_t *data, size_t datalen,
+                           void *user_data, void *stream_user_data) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
+  size_t pending;
+  (void)conn;
+  (void)offset;
+  (void)stream_user_data;
+
+  if (stream_id != quic->stream_id)
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (quic->rx_offset) {
+    pending = quic->rx_len - quic->rx_offset;
+    memmove(quic->rx_data, quic->rx_data + quic->rx_offset, pending);
+    quic->rx_len = pending;
+    quic->rx_offset = 0;
+  }
+  if (datalen > COAP_DEFAULT_MAX_PDU_RX_SIZE - quic->rx_len ||
+      !coap_quic_reserve(&quic->rx_data, &quic->rx_cap,
+                         quic->rx_len + datalen,
+                         COAP_DEFAULT_MAX_PDU_RX_SIZE))
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (datalen) {
+    memcpy(quic->rx_data + quic->rx_len, data, datalen);
+    quic->rx_len += datalen;
+  }
+  if (flags & NGTCP2_STREAM_DATA_FLAG_FIN)
+    quic->peer_stream_fin = 1;
+  return 0;
+}
+
+static int
+coap_quic_stream_reset(ngtcp2_conn *conn, int64_t stream_id,
+                       uint64_t final_size, uint64_t app_error_code,
+                       void *user_data, void *stream_user_data) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
+  (void)conn;
+  (void)final_size;
+  (void)app_error_code;
+  (void)stream_user_data;
+  if (stream_id == quic->stream_id)
+    quic->peer_stream_fin = 1;
+  return 0;
+}
+
+static int
+coap_quic_stream_close(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
+                       uint64_t app_error_code, void *user_data,
+                       void *stream_user_data) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
+  (void)conn;
+  (void)flags;
+  (void)app_error_code;
+  (void)stream_user_data;
+  if (stream_id == quic->stream_id)
+    quic->peer_stream_fin = 1;
+  return 0;
+}
+
+static int
+coap_quic_acked_stream_data(ngtcp2_conn *conn, int64_t stream_id,
+                            uint64_t offset, uint64_t datalen,
+                            void *user_data, void *stream_user_data) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
+  uint64_t end = offset + datalen;
+  uint64_t tx_end = quic->tx_base + quic->tx_len;
+  size_t i;
+  size_t trim = 0;
+  (void)conn;
+  (void)stream_user_data;
+
+  if (stream_id != quic->stream_id || end < offset || offset < quic->tx_base ||
+      end > tx_end)
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  for (i = (size_t)(offset - quic->tx_base);
+       i < (size_t)(end - quic->tx_base); i++)
+    quic->tx_acked[i] = 1;
+  while (trim < quic->tx_len && quic->tx_acked[trim])
+    trim++;
+  if (trim) {
+    memmove(quic->tx_data, quic->tx_data + trim, quic->tx_len - trim);
+    memmove(quic->tx_acked, quic->tx_acked + trim, quic->tx_len - trim);
+    quic->tx_len -= trim;
+    quic->tx_base += trim;
+  }
+  quic->session->sock.flags |= COAP_SOCKET_CAN_WRITE;
+  return 0;
+}
+
+static int
+coap_quic_extend_local_streams_bidi(ngtcp2_conn *conn,
+                                    uint64_t max_streams,
+                                    void *user_data) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
+  (void)conn;
+  (void)max_streams;
+  quic->stream_available = 1;
+  return 0;
+}
+
+static int
+coap_quic_extend_stream_data(ngtcp2_conn *conn, int64_t stream_id,
+                             uint64_t max_data, void *user_data,
+                             void *stream_user_data) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
+  (void)conn;
+  (void)max_data;
+  (void)stream_user_data;
+  if (stream_id == quic->stream_id)
+    quic->session->sock.flags |= COAP_SOCKET_CAN_WRITE;
+  return 0;
+}
+
+static int
+coap_quic_extend_connection_data(ngtcp2_conn *conn, uint64_t max_data,
+                                 void *user_data) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
+  (void)conn;
+  (void)max_data;
+  quic->session->sock.flags |= COAP_SOCKET_CAN_WRITE;
+  return 0;
+}
 
 static int
 coap_quic_handshake_completed(ngtcp2_conn *conn, void *user_data) {
   coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
   (void)conn;
   quic->handshake_complete = 1;
-  /* M1 reports transport establishment. M2 starts the CoAP reliable
-   * connection by sending CSM once the QUIC stream writer is available. */
-  quic->session->state = COAP_SESSION_STATE_CSM;
-  coap_session_connected(quic->session);
+  quic->stream_available = 1;
   return 0;
+}
+
+static int
+coap_quic_open_stream(coap_session_t *session, coap_quic_session_t *quic) {
+  int rv;
+
+  if (!quic->handshake_complete || !quic->stream_available ||
+      quic->stream_id >= 0)
+    return 0;
+  rv = ngtcp2_conn_open_bidi_stream(quic->conn, &quic->stream_id, NULL);
+  if (rv == NGTCP2_ERR_STREAM_ID_BLOCKED) {
+    quic->stream_available = 0;
+    return 0;
+  }
+  if (rv != 0) {
+    coap_log_err("QUIC: cannot open CoAP stream: %s\n", ngtcp2_strerror(rv));
+    return -1;
+  }
+  quic->stream_available = 0;
+  session->sock.lfunc[COAP_LAYER_SESSION].l_establish(session);
+  return 1;
 }
 
 static ngtcp2_conn *
@@ -158,8 +346,7 @@ coap_quic_write_packet(coap_session_t *session, coap_quic_session_t *quic) {
   return sent == packet_len;
 }
 
-/* M1 transport setup. Public session creation stays gated until the CoAP
- * stream write path is available. */
+/* Allocate the state shared by the ngtcp2 connection and libcoap session. */
 int
 coap_quic_session_init(coap_session_t *session) {
   coap_quic_session_t *quic;
@@ -169,6 +356,7 @@ coap_quic_session_init(coap_session_t *session) {
   if (!quic)
     return 0;
   memset(quic, 0, sizeof(*quic));
+  quic->stream_id = -1;
   session->quic = quic;
   quic->session = session;
   return 1;
@@ -186,6 +374,7 @@ coap_quic_start(coap_session_t *session) {
 
   if (!quic || !(session->sock.flags & COAP_SOCKET_CONNECTED))
     return 0;
+  session->state = COAP_SESSION_STATE_HANDSHAKE;
 
   quic->tls_ctx = wolfSSL_CTX_new(wolfTLSv1_3_client_method());
   if (!quic->tls_ctx ||
@@ -210,6 +399,13 @@ coap_quic_start(coap_session_t *session) {
   memset(&callbacks, 0, sizeof(callbacks));
   callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
   callbacks.handshake_completed = coap_quic_handshake_completed;
+  callbacks.recv_stream_data = coap_quic_recv_stream_data;
+  callbacks.stream_reset = coap_quic_stream_reset;
+  callbacks.stream_close = coap_quic_stream_close;
+  callbacks.acked_stream_data_offset = coap_quic_acked_stream_data;
+  callbacks.extend_local_streams_bidi = coap_quic_extend_local_streams_bidi;
+  callbacks.extend_max_stream_data = coap_quic_extend_stream_data;
+  callbacks.extend_max_data = coap_quic_extend_connection_data;
   callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
   callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
   callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
@@ -265,8 +461,6 @@ error:
 
 ssize_t
 coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
-  (void)data;
-  (void)datalen;
   coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
   uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
   ngtcp2_path path;
@@ -276,32 +470,126 @@ coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
 
   if (!quic || !quic->conn)
     return -1;
-  packet_len = coap_socket_read(&session->sock, packet, sizeof(packet));
-  if (packet_len <= 0)
-    return packet_len;
-  memset(&path, 0, sizeof(path));
-  memset(&pi, 0, sizeof(pi));
-  path.local.addr = (struct sockaddr *)&session->addr_info.local.addr;
-  path.local.addrlen = session->addr_info.local.size;
-  path.remote.addr = (struct sockaddr *)&session->addr_info.remote.addr;
-  path.remote.addrlen = session->addr_info.remote.size;
-  rv = ngtcp2_conn_read_pkt(quic->conn, &path, &pi, packet,
-                            (size_t)packet_len, coap_quic_timestamp());
-  if (rv != 0) {
-    coap_log_err("QUIC: packet processing failed: %s\n", ngtcp2_strerror(rv));
+  if (quic->peer_stream_fin && quic->rx_offset == quic->rx_len)
     return -1;
+  if (quic->rx_offset == quic->rx_len) {
+    packet_len = coap_socket_read(&session->sock, packet, sizeof(packet));
+    if (packet_len <= 0)
+      return packet_len;
+    memset(&path, 0, sizeof(path));
+    memset(&pi, 0, sizeof(pi));
+    path.local.addr = (struct sockaddr *)&session->addr_info.local.addr;
+    path.local.addrlen = session->addr_info.local.size;
+    path.remote.addr = (struct sockaddr *)&session->addr_info.remote.addr;
+    path.remote.addrlen = session->addr_info.remote.size;
+    rv = ngtcp2_conn_read_pkt(quic->conn, &path, &pi, packet,
+                              (size_t)packet_len, coap_quic_timestamp());
+    if (rv != 0) {
+      coap_log_err("QUIC: packet processing failed: %s\n", ngtcp2_strerror(rv));
+      return -1;
+    }
+    if (coap_quic_open_stream(session, quic) < 0 ||
+        !coap_quic_write_packet(session, quic) ||
+        coap_quic_flush_stream(session, quic) < 0)
+      return -1;
+    quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
   }
-  if (!coap_quic_write_packet(session, quic))
+  if (quic->rx_offset < quic->rx_len) {
+    size_t available = quic->rx_len - quic->rx_offset;
+    size_t copied = available < datalen ? available : datalen;
+    memcpy(data, quic->rx_data + quic->rx_offset, copied);
+    quic->rx_offset += copied;
+    if (quic->rx_offset == quic->rx_len) {
+      quic->rx_offset = 0;
+      quic->rx_len = 0;
+    }
+    return (ssize_t)copied;
+  }
+  if (quic->peer_stream_fin)
     return -1;
-  quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
   return 0;
 }
 
 ssize_t
 coap_quic_write(coap_session_t *session, const uint8_t *data, size_t datalen) {
-  (void)session;
-  (void)data;
-  (void)datalen;
+  coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
+  size_t available, accepted;
+
+  if (!quic || !quic->conn || quic->stream_id < 0 || !datalen)
+    return 0;
+  available = COAP_DEFAULT_MAX_PDU_RX_SIZE - quic->tx_len;
+  accepted = datalen < available ? datalen : available;
+  if (!accepted) {
+    session->sock.flags |= COAP_SOCKET_WANT_WRITE;
+    return 0;
+  }
+  if (!coap_quic_reserve(&quic->tx_data, &quic->tx_cap,
+                         quic->tx_len + accepted,
+                         COAP_DEFAULT_MAX_PDU_RX_SIZE) ||
+      !coap_quic_reserve(&quic->tx_acked, &quic->tx_acked_cap,
+                         quic->tx_len + accepted,
+                         COAP_DEFAULT_MAX_PDU_RX_SIZE))
+    return -1;
+  memcpy(quic->tx_data + quic->tx_len, data, accepted);
+  memset(quic->tx_acked + quic->tx_len, 0, accepted);
+  quic->tx_len += accepted;
+  if (accepted < datalen)
+    session->sock.flags |= COAP_SOCKET_WANT_WRITE;
+  if (coap_quic_flush_stream(session, quic) < 0)
+    return -1;
+  return (ssize_t)accepted;
+}
+
+static int
+coap_quic_flush_stream(coap_session_t *session, coap_quic_session_t *quic) {
+  while (quic->stream_id >= 0 &&
+         quic->tx_submitted < quic->tx_base + quic->tx_len) {
+    uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+    ngtcp2_path path;
+    ngtcp2_pkt_info pi;
+    ngtcp2_vec vec;
+    ngtcp2_ssize data_written = -1;
+    ngtcp2_ssize packet_len;
+    size_t index = (size_t)(quic->tx_submitted - quic->tx_base);
+    size_t data_len = quic->tx_len - index;
+    ssize_t sent;
+
+    memset(&path, 0, sizeof(path));
+    memset(&pi, 0, sizeof(pi));
+    path.local.addr = (struct sockaddr *)&session->addr_info.local.addr;
+    path.local.addrlen = session->addr_info.local.size;
+    path.remote.addr = (struct sockaddr *)&session->addr_info.remote.addr;
+    path.remote.addrlen = session->addr_info.remote.size;
+    vec.base = quic->tx_data + index;
+    vec.len = data_len;
+    packet_len = ngtcp2_conn_writev_stream(quic->conn, &path, &pi, packet,
+                                            sizeof(packet), &data_written,
+                                            NGTCP2_WRITE_STREAM_FLAG_NONE,
+                                            quic->stream_id, &vec, 1,
+                                            coap_quic_timestamp());
+    if (packet_len == NGTCP2_ERR_STREAM_DATA_BLOCKED)
+      break;
+    if (packet_len < 0) {
+      coap_log_err("QUIC: stream packet generation failed: %s\n",
+                   ngtcp2_strerror((int)packet_len));
+      return -1;
+    }
+    if (data_written > 0) {
+      if ((size_t)data_written > data_len)
+        return -1;
+      quic->tx_submitted += (uint64_t)data_written;
+    }
+    if (packet_len > 0) {
+      sent = coap_socket_write(&session->sock, packet, (size_t)packet_len);
+      if (sent != packet_len) {
+        coap_log_err("QUIC: failed to send stream packet\n");
+        return -1;
+      }
+    }
+    quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
+    if (data_written <= 0)
+      break;
+  }
   return 0;
 }
 
@@ -331,13 +619,15 @@ coap_quic_handle_timeout(coap_session_t *session, coap_tick_t now) {
   }
   if (!coap_quic_write_packet(session, quic))
     return -1;
+  if (coap_quic_flush_stream(session, quic) < 0)
+    return -1;
   quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
   return 0;
 }
 
 void
 coap_quic_establish(coap_session_t *session) {
-  (void)session;
+  coap_session_establish(session);
 }
 
 void
@@ -371,6 +661,9 @@ coap_quic_close(coap_session_t *session) {
       wolfSSL_free(quic->tls);
     if (quic->tls_ctx)
       wolfSSL_CTX_free(quic->tls_ctx);
+    coap_free_type(COAP_STRING, quic->rx_data);
+    coap_free_type(COAP_STRING, quic->tx_data);
+    coap_free_type(COAP_STRING, quic->tx_acked);
     coap_free_type(COAP_DTLS_SESSION, quic);
     session->quic = NULL;
   }

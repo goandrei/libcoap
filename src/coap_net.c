@@ -2234,7 +2234,10 @@ coap_read_session(coap_context_t *ctx, coap_session_t *session, coap_tick_t now)
       }
     } while (bytes_read == 0 && retry);
     if (bytes_read < 0)
-      coap_session_disconnected_lkd(session, COAP_NACK_NOT_DELIVERABLE);
+      coap_session_disconnected_lkd(session,
+                                    session->proto == COAP_PROTO_QUIC ?
+                                    COAP_NACK_TLS_FAILED :
+                                    COAP_NACK_NOT_DELIVERABLE);
 #endif /* !COAP_DISABLE_TCP */
   }
 }

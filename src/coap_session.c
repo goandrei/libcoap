@@ -2113,7 +2113,8 @@ coap_new_endpoint_lkd(coap_context_t *context, const coap_address_t *listen_addr
     goto error;
   }
 
-  if (proto == COAP_PROTO_QUIC && !coap_quic_is_supported()) {
+  if (proto == COAP_PROTO_QUIC &&
+      (!coap_quic_is_supported() || !coap_quic_server_is_supported())) {
     coap_log_crit("coap_new_endpoint: QUIC not supported\n");
     goto error;
   }
