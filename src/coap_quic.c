@@ -15,6 +15,7 @@
 #include <ngtcp2/ngtcp2_crypto_wolfssl.h>
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
+#include <wolfssl/openssl/ssl.h>
 #endif
 
 int
@@ -26,10 +27,13 @@ coap_quic_is_supported(void) {
 #endif
 }
 
-/* QUIC server endpoint support is added in M3. */
 int
 coap_quic_server_is_supported(void) {
+#if defined(COAP_WITH_NGTCP2) && COAP_SERVER_SUPPORT
+  return 1;
+#else
   return 0;
+#endif
 }
 
 #ifdef COAP_WITH_NGTCP2
@@ -44,6 +48,8 @@ typedef struct coap_quic_session_t {
   uint8_t stream_available;
   uint8_t handshake_complete;
   uint8_t peer_stream_fin;
+  uint8_t is_server;
+  uint8_t server_established;
   uint8_t *rx_data;
   size_t rx_len;
   size_t rx_offset;
@@ -98,8 +104,12 @@ coap_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
   (void)offset;
   (void)stream_user_data;
 
-  if (stream_id != quic->stream_id)
-    return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (stream_id != quic->stream_id) {
+    if (!quic->is_server || stream_id != 0 || quic->stream_id >= 0)
+      return NGTCP2_ERR_CALLBACK_FAILURE;
+    else
+      quic->stream_id = stream_id;
+  }
   if (quic->rx_offset) {
     pending = quic->rx_len - quic->rx_offset;
     memmove(quic->rx_data, quic->rx_data + quic->rx_offset, pending);
@@ -117,6 +127,7 @@ coap_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
   }
   if (flags & NGTCP2_STREAM_DATA_FLAG_FIN)
     quic->peer_stream_fin = 1;
+  quic->session->sock.flags |= COAP_SOCKET_CAN_READ;
   return 0;
 }
 
@@ -129,8 +140,10 @@ coap_quic_stream_reset(ngtcp2_conn *conn, int64_t stream_id,
   (void)final_size;
   (void)app_error_code;
   (void)stream_user_data;
-  if (stream_id == quic->stream_id)
+  if (stream_id == quic->stream_id) {
     quic->peer_stream_fin = 1;
+    quic->session->sock.flags |= COAP_SOCKET_CAN_READ;
+  }
   return 0;
 }
 
@@ -143,8 +156,10 @@ coap_quic_stream_close(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   (void)flags;
   (void)app_error_code;
   (void)stream_user_data;
-  if (stream_id == quic->stream_id)
+  if (stream_id == quic->stream_id) {
     quic->peer_stream_fin = 1;
+    quic->session->sock.flags |= COAP_SOCKET_CAN_READ;
+  }
   return 0;
 }
 
@@ -217,7 +232,8 @@ coap_quic_handshake_completed(ngtcp2_conn *conn, void *user_data) {
   coap_quic_session_t *quic = (coap_quic_session_t *)user_data;
   (void)conn;
   quic->handshake_complete = 1;
-  quic->stream_available = 1;
+  if (!quic->is_server)
+    quic->stream_available = 1;
   return 0;
 }
 
@@ -342,7 +358,11 @@ coap_quic_write_packet(coap_session_t *session, coap_quic_session_t *quic) {
   }
   if (packet_len == 0)
     return 1;
-  sent = coap_socket_write(&session->sock, packet, (size_t)packet_len);
+  if (session->type == COAP_SESSION_TYPE_SERVER && session->endpoint)
+    sent = coap_socket_send(&session->endpoint->sock, session, packet,
+                            (size_t)packet_len);
+  else
+    sent = coap_socket_write(&session->sock, packet, (size_t)packet_len);
   return sent == packet_len;
 }
 
@@ -403,7 +423,8 @@ coap_quic_start(coap_session_t *session) {
   callbacks.stream_reset = coap_quic_stream_reset;
   callbacks.stream_close = coap_quic_stream_close;
   callbacks.acked_stream_data_offset = coap_quic_acked_stream_data;
-  callbacks.extend_local_streams_bidi = coap_quic_extend_local_streams_bidi;
+  callbacks.extend_max_local_streams_bidi =
+      coap_quic_extend_local_streams_bidi;
   callbacks.extend_max_stream_data = coap_quic_extend_stream_data;
   callbacks.extend_max_data = coap_quic_extend_connection_data;
   callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
@@ -434,6 +455,10 @@ coap_quic_start(coap_session_t *session) {
   ngtcp2_settings_default(&settings);
   settings.initial_ts = coap_quic_timestamp();
   ngtcp2_transport_params_default(&params);
+  params.initial_max_data = COAP_DEFAULT_MAX_PDU_RX_SIZE;
+  params.initial_max_stream_data_bidi_local = COAP_DEFAULT_MAX_PDU_RX_SIZE;
+  params.initial_max_stream_data_bidi_remote = COAP_DEFAULT_MAX_PDU_RX_SIZE;
+  params.initial_max_streams_bidi = 1;
   quic->conn_ref.get_conn = coap_quic_get_conn;
   quic->conn_ref.user_data = quic;
 
@@ -472,7 +497,7 @@ coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
     return -1;
   if (quic->peer_stream_fin && quic->rx_offset == quic->rx_len)
     return -1;
-  if (quic->rx_offset == quic->rx_len) {
+  if (!quic->is_server && quic->rx_offset == quic->rx_len) {
     packet_len = coap_socket_read(&session->sock, packet, sizeof(packet));
     if (packet_len <= 0)
       return packet_len;
@@ -515,7 +540,7 @@ coap_quic_write(coap_session_t *session, const uint8_t *data, size_t datalen) {
   coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
   size_t available, accepted;
 
-  if (!quic || !quic->conn || quic->stream_id < 0 || !datalen)
+  if (!quic || !quic->conn || !datalen)
     return 0;
   available = COAP_DEFAULT_MAX_PDU_RX_SIZE - quic->tx_len;
   accepted = datalen < available ? datalen : available;
@@ -580,7 +605,11 @@ coap_quic_flush_stream(coap_session_t *session, coap_quic_session_t *quic) {
       quic->tx_submitted += (uint64_t)data_written;
     }
     if (packet_len > 0) {
-      sent = coap_socket_write(&session->sock, packet, (size_t)packet_len);
+      if (session->type == COAP_SESSION_TYPE_SERVER && session->endpoint)
+        sent = coap_socket_send(&session->endpoint->sock, session, packet,
+                                (size_t)packet_len);
+      else
+        sent = coap_socket_write(&session->sock, packet, (size_t)packet_len);
       if (sent != packet_len) {
         coap_log_err("QUIC: failed to send stream packet\n");
         return -1;
@@ -591,6 +620,148 @@ coap_quic_flush_stream(coap_session_t *session, coap_quic_session_t *quic) {
       break;
   }
   return 0;
+}
+
+static int
+coap_quic_server_alpn_select(WOLFSSL *tls COAP_UNUSED,
+                             const unsigned char **out,
+                             unsigned char *outlen,
+                             const unsigned char *in,
+                             unsigned int inlen,
+                             void *arg COAP_UNUSED) {
+  static const unsigned char coap_alpn[] = {4, 'c', 'o', 'a', 'p'};
+  unsigned char *selected = NULL;
+  int rv = wolfSSL_select_next_proto(&selected, outlen, coap_alpn,
+                                     sizeof(coap_alpn), in, inlen);
+  if (rv != OPENSSL_NPN_NEGOTIATED)
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+  *out = selected;
+  return SSL_TLSEXT_ERR_OK;
+}
+
+int
+coap_quic_handle_packet(coap_session_t *session, const uint8_t *data,
+                        size_t data_len, coap_tick_t now) {
+#if COAP_SERVER_SUPPORT
+  coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
+  ngtcp2_path path;
+  ngtcp2_pkt_info pi;
+  ngtcp2_pkt_hd hd;
+  int rv;
+  int emit_new_session = 0;
+
+  if (!quic || session->type != COAP_SESSION_TYPE_SERVER || !session->endpoint)
+    return -1;
+  memset(&path, 0, sizeof(path));
+  path.local.addr = (struct sockaddr *)&session->addr_info.local.addr;
+  path.local.addrlen = session->addr_info.local.size;
+  path.remote.addr = (struct sockaddr *)&session->addr_info.remote.addr;
+  path.remote.addrlen = session->addr_info.remote.size;
+  memset(&pi, 0, sizeof(pi));
+
+  if (!quic->conn) {
+    ngtcp2_callbacks callbacks;
+    ngtcp2_settings settings;
+    ngtcp2_transport_params params;
+    ngtcp2_cid scid;
+
+    if (ngtcp2_accept(&hd, data, data_len) != 0 ||
+        hd.type != NGTCP2_PKT_INITIAL)
+      return -1;
+    quic->is_server = 1;
+    quic->tls_ctx = wolfSSL_CTX_new(wolfTLSv1_3_server_method());
+    if (!quic->tls_ctx ||
+        ngtcp2_crypto_wolfssl_configure_server_context(quic->tls_ctx) != 0) {
+      coap_log_err("QUIC: failed to initialize wolfSSL server context\n");
+      return -1;
+    }
+    wolfSSL_CTX_set_alpn_select_cb(quic->tls_ctx,
+                                   coap_quic_server_alpn_select, NULL);
+    quic->tls = wolfSSL_new(quic->tls_ctx);
+    if (!quic->tls ||
+        !coap_dtls_context_setup_quic_server(session->context, session,
+                                             quic->tls)) {
+      coap_log_err("QUIC: failed to configure server certificate/key\n");
+      return -1;
+    }
+    memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+    callbacks.handshake_completed = coap_quic_handshake_completed;
+    callbacks.recv_stream_data = coap_quic_recv_stream_data;
+    callbacks.stream_reset = coap_quic_stream_reset;
+    callbacks.stream_close = coap_quic_stream_close;
+    callbacks.acked_stream_data_offset = coap_quic_acked_stream_data;
+    callbacks.extend_max_local_streams_bidi =
+        coap_quic_extend_local_streams_bidi;
+    callbacks.extend_max_stream_data = coap_quic_extend_stream_data;
+    callbacks.extend_max_data = coap_quic_extend_connection_data;
+    callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
+    callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
+    callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
+    callbacks.rand = coap_quic_rand;
+    callbacks.update_key = ngtcp2_crypto_update_key_cb;
+    callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+    callbacks.get_new_connection_id2 = coap_quic_new_cid;
+    callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+    ngtcp2_settings_default(&settings);
+    settings.initial_ts = coap_quic_timestamp();
+    ngtcp2_transport_params_default(&params);
+    params.initial_max_data = COAP_DEFAULT_MAX_PDU_RX_SIZE;
+    params.initial_max_stream_data_bidi_local =
+        COAP_DEFAULT_MAX_PDU_RX_SIZE;
+    params.initial_max_stream_data_bidi_remote =
+        COAP_DEFAULT_MAX_PDU_RX_SIZE;
+    params.initial_max_streams_bidi = 1;
+    memset(&scid, 0, sizeof(scid));
+    scid.datalen = 8;
+    coap_quic_rand(scid.data, scid.datalen, NULL);
+    quic->conn_ref.get_conn = coap_quic_get_conn;
+    quic->conn_ref.user_data = quic;
+    rv = ngtcp2_conn_server_new(&quic->conn, &hd.scid, &scid, &path,
+                                hd.version, &callbacks, &settings, &params,
+                                NULL, quic);
+    if (rv != 0) {
+      coap_log_err("QUIC: ngtcp2_conn_server_new: %s\n", ngtcp2_strerror(rv));
+      return -1;
+    }
+    wolfSSL_set_app_data(quic->tls, &quic->conn_ref);
+    ngtcp2_conn_set_tls_native_handle(quic->conn, quic->tls);
+  }
+  rv = ngtcp2_conn_read_pkt(quic->conn, &path, &pi, data, data_len,
+                            coap_quic_timestamp());
+  if (rv != 0) {
+    coap_log_debug("QUIC: server packet rejected: %s\n", ngtcp2_strerror(rv));
+    return -1;
+  }
+  if (!coap_quic_write_packet(session, quic))
+    return -1;
+  if (quic->is_server && quic->handshake_complete &&
+      !quic->server_established) {
+    quic->server_established = 1;
+    session->state = COAP_SESSION_STATE_ESTABLISHED;
+    session->sock.lfunc[COAP_LAYER_SESSION].l_establish(session);
+    emit_new_session = 1;
+  }
+  if (coap_quic_flush_stream(session, quic) < 0)
+    return -1;
+  quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
+  session->last_rx_tx = now;
+  if (quic->rx_len)
+    session->sock.flags |= COAP_SOCKET_CAN_READ;
+  if (emit_new_session)
+    coap_handle_event_lkd(session->context, COAP_EVENT_SERVER_SESSION_NEW,
+                          session);
+  return 1;
+#else
+  (void)session;
+  (void)data;
+  (void)data_len;
+  (void)now;
+  return -1;
+#endif
 }
 
 coap_tick_t
@@ -634,7 +805,10 @@ void
 coap_quic_close(coap_session_t *session) {
   if (session->quic) {
     coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
-    if (quic->conn && coap_netif_available(session)) {
+    if (quic->conn &&
+        (coap_netif_available(session) ||
+         (session->type == COAP_SESSION_TYPE_SERVER && session->endpoint &&
+          session->endpoint->sock.flags != COAP_SOCKET_EMPTY))) {
       uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
       ngtcp2_path path;
       ngtcp2_pkt_info pi;
@@ -652,8 +826,14 @@ coap_quic_close(coap_session_t *session) {
       packet_len = ngtcp2_conn_write_connection_close(
           quic->conn, &path, &pi, packet, sizeof(packet), &ccerr,
           coap_quic_timestamp());
-      if (packet_len > 0)
-        (void)coap_socket_write(&session->sock, packet, (size_t)packet_len);
+      if (packet_len > 0) {
+        if (session->type == COAP_SESSION_TYPE_SERVER && session->endpoint)
+          (void)coap_socket_send(&session->endpoint->sock, session, packet,
+                                 (size_t)packet_len);
+        else
+          (void)coap_socket_write(&session->sock, packet,
+                                  (size_t)packet_len);
+      }
     }
     if (quic->conn)
       ngtcp2_conn_del(quic->conn);
@@ -669,6 +849,16 @@ coap_quic_close(coap_session_t *session) {
   }
 }
 #else
+int
+coap_quic_handle_packet(coap_session_t *session, const uint8_t *data,
+                        size_t data_len, coap_tick_t now) {
+  (void)session;
+  (void)data;
+  (void)data_len;
+  (void)now;
+  return -1;
+}
+
 int
 coap_quic_session_init(coap_session_t *session) {
   (void)session;

@@ -119,6 +119,13 @@ int coap_dtls_context_set_pki(coap_context_t *coap_context,
                               const coap_dtls_pki_t *setup_data,
                               const coap_dtls_role_t role);
 
+/* Configure a wolfSSL TLS 1.3 context/session for QUIC using the configured
+ * server PKI credentials.  Arguments are opaque to keep this header usable by
+ * builds that do not include wolfSSL types. */
+int coap_dtls_context_setup_quic_server(coap_context_t *coap_context,
+                                        coap_session_t *session,
+                                        void *tls);
+
 /**
  * Set the dtls context's default Root CA information for a client or server.
  *
@@ -145,6 +152,10 @@ int coap_dtls_context_set_pki_root_cas(coap_context_t *coap_context,
  */
 
 int coap_dtls_context_check_keys_enabled(coap_context_t *coap_context);
+
+/* QUIC server requires an X.509 certificate and private key; PSK and RPK are
+ * not part of the current QUIC profile. */
+int coap_dtls_context_check_quic_keys_enabled(coap_context_t *coap_context);
 
 /**
  * Releases the storage allocated for @p dtls_context.

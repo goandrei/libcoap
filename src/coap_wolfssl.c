@@ -1235,8 +1235,8 @@ setup_pki_ssl(WOLFSSL *ssl,
       break;
     case COAP_PKI_KEY_DEF_PEM_BUF: /* define public cert */
       if (!(wolfSSL_use_certificate_chain_buffer(ssl,
-                                                 key.key.define.private_key.u_byte,
-                                                 (long)key.key.define.private_key_len))) {
+                                                 key.key.define.public_cert.u_byte,
+                                                 (long)key.key.define.public_cert_len))) {
         return coap_dtls_define_issue(COAP_DEFINE_KEY_PUBLIC,
                                       COAP_DEFINE_FAIL_BAD,
                                       &key, role, 0);
@@ -1805,6 +1805,26 @@ coap_dtls_context_set_pki(coap_context_t *ctx,
   return 1;
 }
 
+/* Apply the server certificate and private key to a QUIC TLS session.  QUIC
+ * owns a separate TLS 1.3 context, but uses the same PKI key description as
+ * the existing DTLS/TLS server paths. */
+int
+coap_dtls_context_setup_quic_server(coap_context_t *ctx,
+                                    coap_session_t *session,
+                                    void *tls_handle) {
+  coap_wolfssl_context_t *w_context =
+      (coap_wolfssl_context_t *)ctx->dtls_context;
+  WOLFSSL *tls = (WOLFSSL *)tls_handle;
+
+  if (!w_context || !tls || !(w_context->psk_pki_enabled & IS_PKI) ||
+      w_context->setup_data.is_rpk_not_cert)
+    return 0;
+  wolfSSL_set_app_data(tls, session);
+  if (!setup_pki_ssl(tls, &w_context->setup_data, COAP_DTLS_ROLE_SERVER))
+    return 0;
+  return 1;
+}
+
 int
 coap_dtls_context_set_pki_root_cas(coap_context_t *ctx,
                                    const char *ca_file,
@@ -1844,6 +1864,15 @@ coap_dtls_context_check_keys_enabled(coap_context_t *ctx) {
   coap_wolfssl_context_t *w_context =
       ((coap_wolfssl_context_t *)ctx->dtls_context);
   return w_context->psk_pki_enabled ? 1 : 0;
+}
+
+int
+coap_dtls_context_check_quic_keys_enabled(coap_context_t *ctx) {
+  coap_wolfssl_context_t *w_context =
+      (coap_wolfssl_context_t *)ctx->dtls_context;
+
+  return w_context && (w_context->psk_pki_enabled & IS_PKI) &&
+         !w_context->setup_data.is_rpk_not_cert;
 }
 
 

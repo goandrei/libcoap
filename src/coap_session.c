@@ -1228,13 +1228,19 @@ coap_endpoint_get_session(coap_endpoint_t *endpoint,
            sizeof(session->sock.lfunc));
     if (endpoint->proto == COAP_PROTO_UDP)
       session->state = COAP_SESSION_STATE_ESTABLISHED;
+    else if (endpoint->proto == COAP_PROTO_QUIC)
+      session->state = COAP_SESSION_STATE_HANDSHAKE;
     else if (endpoint->proto == COAP_PROTO_DTLS) {
       session->type = COAP_SESSION_TYPE_HELLO;
     }
     SESSIONS_ADD(endpoint->sessions, session);
     coap_log_debug("***%s: session %p: new incoming session\n",
                    coap_session_str(session), (void *)session);
-    coap_handle_event_lkd(session->context, COAP_EVENT_SERVER_SESSION_NEW, session);
+    /* QUIC sessions are not visible to the application until TLS
+     * authentication has completed. */
+    if (endpoint->proto != COAP_PROTO_QUIC)
+      coap_handle_event_lkd(session->context, COAP_EVENT_SERVER_SESSION_NEW,
+                            session);
   }
   return session;
 }
@@ -2120,8 +2126,14 @@ coap_new_endpoint_lkd(coap_context_t *context, const coap_address_t *listen_addr
   }
 
   if (proto == COAP_PROTO_DTLS || proto == COAP_PROTO_TLS ||
-      proto == COAP_PROTO_WSS) {
+      proto == COAP_PROTO_WSS || proto == COAP_PROTO_QUIC) {
+#ifdef COAP_WITH_NGTCP2
+    if (proto == COAP_PROTO_QUIC ?
+        !coap_dtls_context_check_quic_keys_enabled(context) :
+        !coap_dtls_context_check_keys_enabled(context)) {
+#else
     if (!coap_dtls_context_check_keys_enabled(context)) {
+#endif
       coap_log_info("coap_new_endpoint: one of coap_context_set_psk() or "
                     "coap_context_set_pki() not called\n");
       goto error;
@@ -2141,7 +2153,7 @@ coap_new_endpoint_lkd(coap_context_t *context, const coap_address_t *listen_addr
   assert(proto < COAP_PROTO_LAST);
   memcpy(&ep->sock.lfunc, coap_layers_coap[proto], sizeof(ep->sock.lfunc));
 
-  if (COAP_PROTO_NOT_RELIABLE(proto)) {
+  if (COAP_PROTO_NOT_RELIABLE(proto) || proto == COAP_PROTO_QUIC) {
     if (!coap_netif_dgrm_listen(ep, listen_addr))
       goto error;
 #ifdef WITH_CONTIKI

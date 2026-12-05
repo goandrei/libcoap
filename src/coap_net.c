@@ -2257,7 +2257,8 @@ coap_read_endpoint(coap_context_t *ctx, coap_endpoint_t *endpoint, coap_tick_t n
 #endif /* ! COAP_CONSTRAINED_STACK */
   coap_packet_t *packet = &e_packet;
 
-  assert(COAP_PROTO_NOT_RELIABLE(endpoint->proto));
+  assert(COAP_PROTO_NOT_RELIABLE(endpoint->proto) ||
+         endpoint->proto == COAP_PROTO_QUIC);
   assert(endpoint->sock.flags & COAP_SOCKET_BOUND);
 
   /* Need to do this as there may be holes in addr_info */
@@ -2277,6 +2278,17 @@ coap_read_endpoint(coap_context_t *ctx, coap_endpoint_t *endpoint, coap_tick_t n
     if (session) {
       coap_log_debug("*  %s: netif: recv %4zd bytes\n",
                      coap_session_str(session), bytes_read);
+      if (endpoint->proto == COAP_PROTO_QUIC) {
+        /* QUIC handshake completion can expose the session to application
+         * code, which may release it immediately. Hold a reference until the
+         * packet has been fully processed. */
+        coap_session_reference_lkd(session);
+        result = coap_quic_handle_packet(session,
+                                         (const uint8_t *)packet->payload,
+                                         packet->length, now);
+        coap_session_release_lkd(session);
+        return result;
+      }
       result = coap_handle_dgram_for_proto(ctx, session, packet);
       if (endpoint->proto == COAP_PROTO_DTLS && session->type == COAP_SESSION_TYPE_HELLO && result == 1)
         coap_session_new_dtls_session(session, now);
@@ -2387,6 +2399,9 @@ coap_io_do_epoll_lkd(coap_context_t *ctx, struct epoll_event *events, size_t nev
 #else /* COAP_EPOLL_SUPPORT */
   coap_tick_t now;
   size_t j;
+#if COAP_SERVER_SUPPORT
+  coap_session_t *session, *rtmp;
+#endif
 
   coap_lock_check_locked(ctx);
   coap_ticks(&now);
@@ -2422,6 +2437,18 @@ coap_io_do_epoll_lkd(coap_context_t *ctx, struct epoll_event *events, size_t nev
           coap_accept_endpoint(endpoint->context, endpoint, now, NULL);
         }
 #endif /* !COAP_DISABLE_TCP */
+
+        /* QUIC sessions share the endpoint UDP socket, so they do not have
+         * individual epoll registrations. Drain stream data after dispatching
+         * a QUIC packet on the endpoint socket. */
+        SESSIONS_ITER_SAFE(endpoint->sessions, session, rtmp) {
+          coap_session_reference_lkd(session);
+          if (session->sock.flags & COAP_SOCKET_CAN_READ)
+            coap_read_session(endpoint->context, session, now);
+          if (session->sock.flags & COAP_SOCKET_CAN_WRITE)
+            coap_write_session(endpoint->context, session, now);
+          coap_session_release_lkd(session);
+        }
 
       } else
 #endif /* COAP_SERVER_SUPPORT */

@@ -295,6 +295,10 @@ coap_mid_t coap_retransmit(coap_context_t *context, coap_queue_t *node);
  */
 int coap_handle_dgram(coap_context_t *ctx, coap_session_t *session, uint8_t *data, size_t data_len);
 
+/* Process a QUIC packet received on a shared server UDP endpoint. */
+int coap_quic_handle_packet(coap_session_t *session, const uint8_t *data,
+                            size_t data_len, coap_tick_t now);
+
 /**
  * This function removes the element with given @p id from the list given list.
  * If @p id was found, @p node is updated to point to the removed element. Note
