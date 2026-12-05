@@ -122,5 +122,7 @@ void coap_quic_close(coap_session_t *session);
 #endif
 int coap_quic_session_init(coap_session_t *session);
 int coap_quic_start(coap_session_t *session);
+coap_tick_t coap_quic_get_timeout(coap_session_t *session);
+int coap_quic_handle_timeout(coap_session_t *session, coap_tick_t now);
 
 #endif /* COAP_LAYERS_INTERNAL_H_ */

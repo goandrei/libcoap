@@ -1532,6 +1532,19 @@ release_1:
       if (tls_timeout > 0 && (timeout == 0 || tls_timeout - now < timeout))
         timeout = tls_timeout - now;
     }
+    if (s->proto == COAP_PROTO_QUIC) {
+      coap_tick_t quic_timeout = coap_quic_get_timeout(s);
+
+      if (quic_timeout > 0 && quic_timeout <= now) {
+        if (coap_quic_handle_timeout(s, now) < 0) {
+          coap_session_disconnected_lkd(s, COAP_NACK_TLS_FAILED);
+          goto release_2;
+        }
+        quic_timeout = coap_quic_get_timeout(s);
+      }
+      if (quic_timeout > 0 && (timeout == 0 || quic_timeout - now < timeout))
+        timeout = quic_timeout - now;
+    }
 
     /* Check if any client large receives are missing blocks */
     if (s->lg_crcv) {

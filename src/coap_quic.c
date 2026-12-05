@@ -24,8 +24,11 @@
  */
 int
 coap_quic_is_supported(void) {
-  /* M1 adds build integration only; the transport becomes usable in M2. */
+#ifdef COAP_WITH_NGTCP2
+  return 1;
+#else
   return 0;
+#endif
 }
 
 #ifdef COAP_WITH_NGTCP2
@@ -252,6 +255,7 @@ coap_quic_start(coap_session_t *session) {
    * timer-driven retransmission are handled by the event-loop integration. */
   if (!coap_quic_write_packet(session, quic))
     goto error;
+  quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
   return 1;
 
 error:
@@ -289,6 +293,7 @@ coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
   }
   if (!coap_quic_write_packet(session, quic))
     return -1;
+  quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
   return 0;
 }
 
@@ -297,6 +302,36 @@ coap_quic_write(coap_session_t *session, const uint8_t *data, size_t datalen) {
   (void)session;
   (void)data;
   (void)datalen;
+  return 0;
+}
+
+coap_tick_t
+coap_quic_get_timeout(coap_session_t *session) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
+
+  if (!quic || quic->expiry == UINT64_MAX)
+    return 0;
+  return (coap_tick_t)(quic->expiry / NGTCP2_SECONDS * COAP_TICKS_PER_SECOND +
+                       quic->expiry % NGTCP2_SECONDS * COAP_TICKS_PER_SECOND /
+                       NGTCP2_SECONDS);
+}
+
+int
+coap_quic_handle_timeout(coap_session_t *session, coap_tick_t now) {
+  coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
+  int rv;
+
+  if (!quic || !quic->conn || quic->expiry == UINT64_MAX ||
+      coap_quic_get_timeout(session) > now)
+    return 0;
+  rv = ngtcp2_conn_handle_expiry(quic->conn, coap_quic_timestamp());
+  if (rv != 0) {
+    coap_log_err("QUIC: timeout handling failed: %s\n", ngtcp2_strerror(rv));
+    return -1;
+  }
+  if (!coap_quic_write_packet(session, quic))
+    return -1;
+  quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
   return 0;
 }
 
@@ -309,6 +344,27 @@ void
 coap_quic_close(coap_session_t *session) {
   if (session->quic) {
     coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
+    if (quic->conn && coap_netif_available(session)) {
+      uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+      ngtcp2_path path;
+      ngtcp2_pkt_info pi;
+      ngtcp2_ccerr ccerr;
+      ngtcp2_ssize packet_len;
+
+      memset(&path, 0, sizeof(path));
+      memset(&pi, 0, sizeof(pi));
+      path.local.addr = (struct sockaddr *)&session->addr_info.local.addr;
+      path.local.addrlen = session->addr_info.local.size;
+      path.remote.addr = (struct sockaddr *)&session->addr_info.remote.addr;
+      path.remote.addrlen = session->addr_info.remote.size;
+      ngtcp2_ccerr_default(&ccerr);
+      ngtcp2_ccerr_set_application_error(&ccerr, 0, NULL, 0);
+      packet_len = ngtcp2_conn_write_connection_close(
+          quic->conn, &path, &pi, packet, sizeof(packet), &ccerr,
+          coap_quic_timestamp());
+      if (packet_len > 0)
+        (void)coap_socket_write(&session->sock, packet, (size_t)packet_len);
+    }
     if (quic->conn)
       ngtcp2_conn_del(quic->conn);
     if (quic->tls)
@@ -329,6 +385,19 @@ coap_quic_session_init(coap_session_t *session) {
 int
 coap_quic_start(coap_session_t *session) {
   (void)session;
+  return 0;
+}
+
+coap_tick_t
+coap_quic_get_timeout(coap_session_t *session) {
+  (void)session;
+  return 0;
+}
+
+int
+coap_quic_handle_timeout(coap_session_t *session, coap_tick_t now) {
+  (void)session;
+  (void)now;
   return 0;
 }
 #endif /* COAP_WITH_NGTCP2 */
