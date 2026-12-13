@@ -522,8 +522,27 @@ coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
   if (quic->rx_offset < quic->rx_len) {
     size_t available = quic->rx_len - quic->rx_offset;
     size_t copied = available < datalen ? available : datalen;
+    int rv;
+
     memcpy(data, quic->rx_data + quic->rx_offset, copied);
     quic->rx_offset += copied;
+    /* Return receive credit only after libcoap has drained bytes from the
+     * bounded application buffer. This keeps QUIC flow control aligned with
+     * the memory limit instead of permanently stopping at the initial
+     * transport window. */
+    if (copied) {
+      rv = ngtcp2_conn_extend_max_stream_offset(quic->conn, quic->stream_id,
+                                                copied);
+      if (rv != 0) {
+        coap_log_err("QUIC: failed to extend stream receive window: %s\n",
+                     ngtcp2_strerror(rv));
+        return -1;
+      }
+      ngtcp2_conn_extend_max_offset(quic->conn, copied);
+      if (!coap_quic_write_packet(session, quic))
+        return -1;
+      quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
+    }
     if (quic->rx_offset == quic->rx_len) {
       quic->rx_offset = 0;
       quic->rx_len = 0;

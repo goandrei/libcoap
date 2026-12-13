@@ -1436,6 +1436,23 @@ coap_io_prepare_io_lkd(coap_context_t *ctx,
           if (tls_timeout > 0 && (timeout == 0 || tls_timeout - now < timeout))
             timeout = tls_timeout - now;
         }
+        /* QUIC sessions on server endpoints share the endpoint UDP socket,
+         * but each connection still has ngtcp2 timers to drive loss recovery
+         * and idle timeout processing. */
+        if (s->proto == COAP_PROTO_QUIC) {
+          coap_tick_t quic_timeout = coap_quic_get_timeout(s);
+
+          if (quic_timeout > 0 && quic_timeout <= now) {
+            if (coap_quic_handle_timeout(s, now) < 0) {
+              coap_session_disconnected_lkd(s, COAP_NACK_TLS_FAILED);
+              goto release_1;
+            }
+            quic_timeout = coap_quic_get_timeout(s);
+          }
+          if (quic_timeout > 0 &&
+              (timeout == 0 || quic_timeout - now < timeout))
+            timeout = quic_timeout - now;
+        }
         /* Check if any server large receives are missing blocks */
         if (s->lg_srcv) {
           if (coap_block_check_lg_srcv_timeouts(s, now, &s_timeout)) {
