@@ -10,6 +10,7 @@
 
 #ifdef COAP_WITH_NGTCP2
 #include <arpa/inet.h>
+#include <errno.h>
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_wolfssl.h>
@@ -48,6 +49,7 @@ typedef struct coap_quic_session_t {
   uint8_t stream_available;
   uint8_t handshake_complete;
   uint8_t peer_stream_fin;
+  uint8_t skip_connection_close;
   uint8_t is_server;
   uint8_t server_established;
   uint8_t *rx_data;
@@ -65,6 +67,20 @@ typedef struct coap_quic_session_t {
 
 static int coap_quic_flush_stream(coap_session_t *session,
                                   coap_quic_session_t *quic);
+
+/* The server learns the client's stream id from the first stream callback.
+ * Stream 0 is the only client-initiated bidirectional stream allowed by the
+ * initial profile, including when its first event is a reset or close. */
+static int
+coap_quic_track_stream(coap_quic_session_t *quic, int64_t stream_id) {
+  if (stream_id == quic->stream_id)
+    return 1;
+  if (quic->is_server && stream_id == 0 && quic->stream_id < 0) {
+    quic->stream_id = stream_id;
+    return 1;
+  }
+  return 0;
+}
 
 static int
 coap_quic_reserve(uint8_t **data, size_t *capacity, size_t needed,
@@ -93,6 +109,38 @@ coap_quic_reserve(uint8_t **data, size_t *capacity, size_t needed,
   return 1;
 }
 
+/* A generated QUIC datagram that cannot be sent due to temporary socket
+ * backpressure is treated as lost; ngtcp2's loss recovery will retransmit its
+ * stream/control data. Permanent send errors still fail the session. */
+static int
+coap_quic_send_packet(coap_session_t *session, const uint8_t *packet,
+                      size_t packet_len) {
+  ssize_t sent;
+
+  if (session->type == COAP_SESSION_TYPE_SERVER && session->endpoint)
+    sent = coap_socket_send(&session->endpoint->sock, session, packet,
+                            packet_len);
+  else
+    sent = coap_socket_write(&session->sock, packet, packet_len);
+  if (sent == (ssize_t)packet_len)
+    return 1;
+  if ((sent == 0 &&
+       !(session->type == COAP_SESSION_TYPE_SERVER && session->endpoint)) ||
+      (sent < 0 &&
+      (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
+    if (!(session->type == COAP_SESSION_TYPE_SERVER && session->endpoint)) {
+      session->sock.flags &= ~COAP_SOCKET_WANT_WRITE;
+#ifdef COAP_EPOLL_SUPPORT
+      coap_epoll_ctl_mod(&session->sock, EPOLLIN, __func__);
+#endif /* COAP_EPOLL_SUPPORT */
+    }
+    coap_log_debug("QUIC: UDP send deferred; loss recovery will retry\n");
+    return 1;
+  }
+  coap_log_err("QUIC: failed to send UDP packet\n");
+  return 0;
+}
+
 static int
 coap_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
                            int64_t stream_id, uint64_t offset,
@@ -104,12 +152,8 @@ coap_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
   (void)offset;
   (void)stream_user_data;
 
-  if (stream_id != quic->stream_id) {
-    if (!quic->is_server || stream_id != 0 || quic->stream_id >= 0)
-      return NGTCP2_ERR_CALLBACK_FAILURE;
-    else
-      quic->stream_id = stream_id;
-  }
+  if (!coap_quic_track_stream(quic, stream_id))
+    return NGTCP2_ERR_CALLBACK_FAILURE;
   if (quic->rx_offset) {
     pending = quic->rx_len - quic->rx_offset;
     memmove(quic->rx_data, quic->rx_data + quic->rx_offset, pending);
@@ -140,7 +184,7 @@ coap_quic_stream_reset(ngtcp2_conn *conn, int64_t stream_id,
   (void)final_size;
   (void)app_error_code;
   (void)stream_user_data;
-  if (stream_id == quic->stream_id) {
+  if (coap_quic_track_stream(quic, stream_id)) {
     quic->peer_stream_fin = 1;
     quic->session->sock.flags |= COAP_SOCKET_CAN_READ;
   }
@@ -156,7 +200,7 @@ coap_quic_stream_close(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
   (void)flags;
   (void)app_error_code;
   (void)stream_user_data;
-  if (stream_id == quic->stream_id) {
+  if (coap_quic_track_stream(quic, stream_id)) {
     quic->peer_stream_fin = 1;
     quic->session->sock.flags |= COAP_SOCKET_CAN_READ;
   }
@@ -342,7 +386,6 @@ coap_quic_write_packet(coap_session_t *session, coap_quic_session_t *quic) {
   uint8_t packet[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
   ngtcp2_path path;
   ngtcp2_ssize packet_len;
-  ssize_t sent;
 
   memset(&path, 0, sizeof(path));
   path.local.addr = (struct sockaddr *)&session->addr_info.local.addr;
@@ -358,12 +401,7 @@ coap_quic_write_packet(coap_session_t *session, coap_quic_session_t *quic) {
   }
   if (packet_len == 0)
     return 1;
-  if (session->type == COAP_SESSION_TYPE_SERVER && session->endpoint)
-    sent = coap_socket_send(&session->endpoint->sock, session, packet,
-                            (size_t)packet_len);
-  else
-    sent = coap_socket_write(&session->sock, packet, (size_t)packet_len);
-  return sent == packet_len;
+  return coap_quic_send_packet(session, packet, (size_t)packet_len);
 }
 
 /* Allocate the state shared by the ngtcp2 connection and libcoap session. */
@@ -495,8 +533,10 @@ coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
 
   if (!quic || !quic->conn)
     return -1;
-  if (quic->peer_stream_fin && quic->rx_offset == quic->rx_len)
+  if (quic->peer_stream_fin && quic->rx_offset == quic->rx_len) {
+    session->sock.flags &= ~COAP_SOCKET_CAN_READ;
     return -1;
+  }
   if (!quic->is_server && quic->rx_offset == quic->rx_len) {
     packet_len = coap_socket_read(&session->sock, packet, sizeof(packet));
     if (packet_len <= 0)
@@ -510,7 +550,10 @@ coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
     rv = ngtcp2_conn_read_pkt(quic->conn, &path, &pi, packet,
                               (size_t)packet_len, coap_quic_timestamp());
     if (rv != 0) {
-      coap_log_err("QUIC: packet processing failed: %s\n", ngtcp2_strerror(rv));
+      if (rv == NGTCP2_ERR_DRAINING)
+        quic->skip_connection_close = 1;
+      coap_log_debug("QUIC: packet processing failed: %s\n",
+                     ngtcp2_strerror(rv));
       return -1;
     }
     if (coap_quic_open_stream(session, quic) < 0 ||
@@ -522,7 +565,6 @@ coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
   if (quic->rx_offset < quic->rx_len) {
     size_t available = quic->rx_len - quic->rx_offset;
     size_t copied = available < datalen ? available : datalen;
-    int rv;
 
     memcpy(data, quic->rx_data + quic->rx_offset, copied);
     quic->rx_offset += copied;
@@ -546,11 +588,16 @@ coap_quic_read(coap_session_t *session, uint8_t *data, size_t datalen) {
     if (quic->rx_offset == quic->rx_len) {
       quic->rx_offset = 0;
       quic->rx_len = 0;
+      if (!quic->peer_stream_fin)
+        session->sock.flags &= ~COAP_SOCKET_CAN_READ;
     }
     return (ssize_t)copied;
   }
-  if (quic->peer_stream_fin)
+  if (quic->peer_stream_fin) {
+    session->sock.flags &= ~COAP_SOCKET_CAN_READ;
     return -1;
+  }
+  session->sock.flags &= ~COAP_SOCKET_CAN_READ;
   return 0;
 }
 
@@ -563,10 +610,8 @@ coap_quic_write(coap_session_t *session, const uint8_t *data, size_t datalen) {
     return 0;
   available = COAP_DEFAULT_MAX_PDU_RX_SIZE - quic->tx_len;
   accepted = datalen < available ? datalen : available;
-  if (!accepted) {
-    session->sock.flags |= COAP_SOCKET_WANT_WRITE;
+  if (!accepted)
     return 0;
-  }
   if (!coap_quic_reserve(&quic->tx_data, &quic->tx_cap,
                          quic->tx_len + accepted,
                          COAP_DEFAULT_MAX_PDU_RX_SIZE) ||
@@ -577,8 +622,6 @@ coap_quic_write(coap_session_t *session, const uint8_t *data, size_t datalen) {
   memcpy(quic->tx_data + quic->tx_len, data, accepted);
   memset(quic->tx_acked + quic->tx_len, 0, accepted);
   quic->tx_len += accepted;
-  if (accepted < datalen)
-    session->sock.flags |= COAP_SOCKET_WANT_WRITE;
   if (coap_quic_flush_stream(session, quic) < 0)
     return -1;
   return (ssize_t)accepted;
@@ -596,7 +639,6 @@ coap_quic_flush_stream(coap_session_t *session, coap_quic_session_t *quic) {
     ngtcp2_ssize packet_len;
     size_t index = (size_t)(quic->tx_submitted - quic->tx_base);
     size_t data_len = quic->tx_len - index;
-    ssize_t sent;
 
     memset(&path, 0, sizeof(path));
     memset(&pi, 0, sizeof(pi));
@@ -624,15 +666,8 @@ coap_quic_flush_stream(coap_session_t *session, coap_quic_session_t *quic) {
       quic->tx_submitted += (uint64_t)data_written;
     }
     if (packet_len > 0) {
-      if (session->type == COAP_SESSION_TYPE_SERVER && session->endpoint)
-        sent = coap_socket_send(&session->endpoint->sock, session, packet,
-                                (size_t)packet_len);
-      else
-        sent = coap_socket_write(&session->sock, packet, (size_t)packet_len);
-      if (sent != packet_len) {
-        coap_log_err("QUIC: failed to send stream packet\n");
+      if (!coap_quic_send_packet(session, packet, (size_t)packet_len))
         return -1;
-      }
     }
     quic->expiry = ngtcp2_conn_get_expiry2(quic->conn);
     if (data_written <= 0)
@@ -752,6 +787,8 @@ coap_quic_handle_packet(coap_session_t *session, const uint8_t *data,
   rv = ngtcp2_conn_read_pkt(quic->conn, &path, &pi, data, data_len,
                             coap_quic_timestamp());
   if (rv != 0) {
+    if (rv == NGTCP2_ERR_DRAINING)
+      quic->skip_connection_close = 1;
     coap_log_debug("QUIC: server packet rejected: %s\n", ngtcp2_strerror(rv));
     return -1;
   }
@@ -804,7 +841,12 @@ coap_quic_handle_timeout(coap_session_t *session, coap_tick_t now) {
     return 0;
   rv = ngtcp2_conn_handle_expiry(quic->conn, coap_quic_timestamp());
   if (rv != 0) {
-    coap_log_err("QUIC: timeout handling failed: %s\n", ngtcp2_strerror(rv));
+    if (rv == NGTCP2_ERR_IDLE_CLOSE) {
+      quic->skip_connection_close = 1;
+      coap_log_debug("QUIC: connection closed after idle timeout\n");
+    } else {
+      coap_log_err("QUIC: timeout handling failed: %s\n", ngtcp2_strerror(rv));
+    }
     return -1;
   }
   if (!coap_quic_write_packet(session, quic))
@@ -824,7 +866,7 @@ void
 coap_quic_close(coap_session_t *session) {
   if (session->quic) {
     coap_quic_session_t *quic = (coap_quic_session_t *)session->quic;
-    if (quic->conn &&
+    if (quic->conn && !quic->skip_connection_close &&
         (coap_netif_available(session) ||
          (session->type == COAP_SESSION_TYPE_SERVER && session->endpoint &&
           session->endpoint->sock.flags != COAP_SOCKET_EMPTY))) {

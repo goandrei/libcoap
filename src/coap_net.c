@@ -2053,6 +2053,12 @@ coap_write_session(coap_context_t *ctx, coap_session_t *session, coap_tick_t now
   (void)ctx;
   assert(session->sock.flags & COAP_SOCKET_CONNECTED);
 
+  /* QUIC write readiness is raised by ngtcp2 callbacks rather than by the
+   * UDP socket's writable event. Consume it here so callback-driven retries
+   * do not leave the session permanently marked writable. */
+  if (session->proto == COAP_PROTO_QUIC)
+    session->sock.flags &= ~COAP_SOCKET_CAN_WRITE;
+
   while (session->delayqueue) {
     ssize_t bytes_written;
     coap_queue_t *q = session->delayqueue;
@@ -2353,7 +2359,8 @@ coap_io_do_io_lkd(coap_context_t *ctx, coap_tick_t now) {
       if ((s->sock.flags & COAP_SOCKET_CAN_READ) != 0) {
         coap_read_session(ctx, s, now);
       }
-      if ((s->sock.flags & COAP_SOCKET_CAN_WRITE) != 0) {
+      if ((s->sock.flags & COAP_SOCKET_CAN_WRITE) != 0 &&
+          (s->sock.flags & COAP_SOCKET_CONNECTED) != 0) {
         coap_write_session(ctx, s, now);
       }
       coap_session_release_lkd(s);
@@ -2371,7 +2378,8 @@ coap_io_do_io_lkd(coap_context_t *ctx, coap_tick_t now) {
     if ((s->sock.flags & COAP_SOCKET_CAN_READ) != 0 && s->ref > 1) {
       coap_read_session(ctx, s, now);
     }
-    if ((s->sock.flags & COAP_SOCKET_CAN_WRITE) != 0 && s->ref > 1) {
+    if ((s->sock.flags & COAP_SOCKET_CAN_WRITE) != 0 && s->ref > 1 &&
+        (s->sock.flags & COAP_SOCKET_CONNECTED) != 0) {
       coap_write_session(ctx, s, now);
     }
     coap_session_release_lkd(s);
@@ -2447,7 +2455,8 @@ coap_io_do_epoll_lkd(coap_context_t *ctx, struct epoll_event *events, size_t nev
           coap_session_reference_lkd(session);
           if (session->sock.flags & COAP_SOCKET_CAN_READ)
             coap_read_session(endpoint->context, session, now);
-          if (session->sock.flags & COAP_SOCKET_CAN_WRITE)
+          if ((session->sock.flags & COAP_SOCKET_CAN_WRITE) &&
+              (session->sock.flags & COAP_SOCKET_CONNECTED))
             coap_write_session(endpoint->context, session, now);
           coap_session_release_lkd(session);
         }
@@ -2478,7 +2487,16 @@ coap_io_do_epoll_lkd(coap_context_t *ctx, struct epoll_event *events, size_t nev
             coap_read_session(session->context, session, now);
           }
 
+          /* A QUIC packet read can release flow-control credit and raise
+           * CAN_WRITE from inside ngtcp2. There is no per-session EPOLLOUT
+           * event for QUIC, so service that callback-driven readiness here. */
+          if (session->proto == COAP_PROTO_QUIC &&
+              (sock->flags & COAP_SOCKET_CAN_WRITE) &&
+              (sock->flags & COAP_SOCKET_CONNECTED))
+            coap_write_session(session->context, session, now);
+
           if ((sock->flags & COAP_SOCKET_WANT_WRITE) &&
+              (sock->flags & COAP_SOCKET_CONNECTED) &&
               (events[j].events & (EPOLLOUT|EPOLLERR|EPOLLHUP|EPOLLRDHUP))) {
             /*
              * Need to update this to EPOLLIN as EPOLLOUT will normally always

@@ -995,8 +995,13 @@ coap_socket_send(coap_socket_t *sock, coap_session_t *session,
 #endif /* !_WIN32 || __MINGW32__ */
   }
 
-  if (bytes_written < 0)
-    coap_log_crit("coap_socket_send: %s\n", coap_socket_strerror());
+  if (bytes_written < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+      coap_log_debug("coap_socket_send: temporary send failure: %s\n",
+                     coap_socket_strerror());
+    else
+      coap_log_crit("coap_socket_send: %s\n", coap_socket_strerror());
+  }
 
   return bytes_written;
 }
