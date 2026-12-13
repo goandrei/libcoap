@@ -2286,6 +2286,8 @@ coap_read_endpoint(coap_context_t *ctx, coap_endpoint_t *endpoint, coap_tick_t n
         result = coap_quic_handle_packet(session,
                                          (const uint8_t *)packet->payload,
                                          packet->length, now);
+        if (result < 0)
+          coap_session_disconnected_lkd(session, COAP_NACK_TLS_FAILED);
         coap_session_release_lkd(session);
         return result;
       }
