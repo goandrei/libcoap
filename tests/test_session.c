@@ -169,6 +169,29 @@ t_session6(void) {
   coap_session_release(session);
 }
 
+static void
+t_quic_session_support(void) {
+  coap_address_t server;
+  coap_session_t *quic_session;
+
+  coap_address_init(&server);
+  server.size = sizeof(struct sockaddr_in);
+  server.addr.sin.sin_family = AF_INET;
+  server.addr.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  server.addr.sin.sin_port = htons(COAPS_DEFAULT_PORT);
+
+  quic_session = coap_new_client_session(ctx, NULL, &server, COAP_PROTO_QUIC);
+  if (coap_quic_is_supported()) {
+    CU_ASSERT_PTR_NOT_NULL(quic_session);
+    if (quic_session) {
+      CU_ASSERT(quic_session->state == COAP_SESSION_STATE_HANDSHAKE);
+      coap_session_release(quic_session);
+    }
+  } else {
+    CU_ASSERT_PTR_NULL(quic_session);
+  }
+}
+
 /* This function creates a set of nodes for testing. These nodes
  * will exist for all tests and are modified by coap_insert_node()
  * and coap_remove_from_queue().
@@ -224,6 +247,7 @@ t_init_session_tests(void) {
   SESSION_TEST(suite, t_session4);
   SESSION_TEST(suite, t_session5);
   SESSION_TEST(suite, t_session6);
+  SESSION_TEST(suite, t_quic_session_support);
 
   return suite;
 }

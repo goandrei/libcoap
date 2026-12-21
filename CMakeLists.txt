@@ -654,7 +654,7 @@ if(ENABLE_QUIC)
   pkg_check_modules(WOLFSSL_QUIC REQUIRED IMPORTED_TARGET wolfssl)
   include(CheckCSourceCompiles)
   set(CMAKE_REQUIRED_INCLUDES ${WOLFSSL_QUIC_INCLUDE_DIRS})
-  set(CMAKE_REQUIRED_LIBRARIES ${WOLFSSL_QUIC_LIBRARIES})
+  set(CMAKE_REQUIRED_LIBRARIES PkgConfig::WOLFSSL_QUIC)
   check_c_source_compiles("#include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 #include <wolfssl/quic.h>

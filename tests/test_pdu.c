@@ -328,6 +328,63 @@ t_parse_pdu17(void) {
   CU_ASSERT(result == 0);
 }
 
+#if !COAP_DISABLE_TCP
+static void
+t_parse_quic_framing(void) {
+  /* The RFC 8323 framing used by QUIC has 2, 3, 4, or 6 header bytes
+   * depending on the encoded message length. */
+  const uint8_t short_frame[] = { 0x10, COAP_REQUEST_CODE_GET };
+  const uint8_t len8_frame[] = { 0xd0, 0x00, COAP_REQUEST_CODE_GET };
+  const uint8_t len16_frame[] = { 0xe0, 0x00, 0x00, COAP_REQUEST_CODE_GET };
+  const uint8_t len32_frame[] = {
+    0xf0, 0x00, 0x00, 0x00, 0x00, COAP_REQUEST_CODE_GET
+  };
+
+  CU_ASSERT(coap_pdu_parse_header_size(COAP_PROTO_QUIC, short_frame) == 2);
+  CU_ASSERT(coap_pdu_parse_header_size(COAP_PROTO_QUIC, len8_frame) == 3);
+  CU_ASSERT(coap_pdu_parse_header_size(COAP_PROTO_QUIC, len16_frame) == 4);
+  CU_ASSERT(coap_pdu_parse_header_size(COAP_PROTO_QUIC, len32_frame) == 6);
+  CU_ASSERT(coap_pdu_parse_size(COAP_PROTO_QUIC, short_frame,
+                                sizeof(short_frame)) == 1);
+  CU_ASSERT(coap_pdu_parse_size(COAP_PROTO_QUIC, len8_frame,
+                                sizeof(len8_frame)) == 13);
+  CU_ASSERT(coap_pdu_parse_size(COAP_PROTO_QUIC, len16_frame,
+                                sizeof(len16_frame)) == 269);
+  CU_ASSERT(coap_pdu_parse_size(COAP_PROTO_QUIC, len32_frame,
+                                sizeof(len32_frame)) == 65805);
+
+  CU_ASSERT(coap_pdu_parse(COAP_PROTO_QUIC, short_frame,
+                           sizeof(short_frame), pdu) > 0);
+  CU_ASSERT(pdu->type == COAP_MESSAGE_CON);
+  CU_ASSERT(pdu->code == COAP_REQUEST_CODE_GET);
+  CU_ASSERT(pdu->mid == 0);
+  CU_ASSERT(pdu->e_token_length == 0);
+}
+#endif /* !COAP_DISABLE_TCP */
+
+static void
+t_encode_quic_framing(void) {
+#if !COAP_DISABLE_TCP
+  const uint8_t expected[] = { 0x02, COAP_REQUEST_CODE_GET, 'q', 'c' };
+  uint8_t encoded[sizeof(expected)];
+
+  coap_pdu_clear(pdu, pdu->max_size);
+  pdu->type = COAP_MESSAGE_CON;
+  pdu->code = COAP_REQUEST_CODE_GET;
+  CU_ASSERT(coap_add_token(pdu, 2, (const uint8_t *)"qc") == 1);
+  CU_ASSERT(coap_pdu_encode_header(pdu, COAP_PROTO_QUIC) == 2);
+  CU_ASSERT(pdu->hdr_size == 2);
+  memcpy(encoded, pdu->token - pdu->hdr_size, sizeof(encoded));
+  CU_ASSERT(memcmp(encoded, expected, sizeof(expected)) == 0);
+
+  coap_pdu_clear(pdu, pdu->max_size);
+  CU_ASSERT(coap_pdu_parse(COAP_PROTO_QUIC, encoded, sizeof(encoded), pdu) > 0);
+  CU_ASSERT(pdu->code == COAP_REQUEST_CODE_GET);
+  CU_ASSERT(pdu->e_token_length == 2);
+  CU_ASSERT(memcmp(pdu->token, "qc", 2) == 0);
+#endif /* !COAP_DISABLE_TCP */
+}
+
 /************************************************************************
  ** PDU encoder
  ************************************************************************/
@@ -1505,6 +1562,9 @@ t_init_pdu_tests(void) {
   PDU_TEST(suite[0], t_parse_pdu15);
   PDU_TEST(suite[0], t_parse_pdu16);
   PDU_TEST(suite[0], t_parse_pdu17);
+#if !COAP_DISABLE_TCP
+  PDU_TEST(suite[0], t_parse_quic_framing);
+#endif /* !COAP_DISABLE_TCP */
 
   suite[1] = CU_add_suite("pdu encoder", t_pdu_tests_create, t_pdu_tests_remove);
   if (suite[1]) {
@@ -1537,6 +1597,9 @@ t_init_pdu_tests(void) {
     PDU_ENCODER_TEST(suite[1], t_encode_pdu22);
     PDU_ENCODER_TEST(suite[1], t_encode_pdu23);
     PDU_ENCODER_TEST(suite[1], t_encode_pdu24);
+#if !COAP_DISABLE_TCP
+    PDU_ENCODER_TEST(suite[1], t_encode_quic_framing);
+#endif /* !COAP_DISABLE_TCP */
 
   } else                         /* signal error */
     fprintf(stderr, "W: cannot add pdu parser test suite (%s)\n",

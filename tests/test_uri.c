@@ -1045,6 +1045,53 @@ t_parse_uri33(void) {
   coap_delete_pdu(pdu);
 }
 
+/* coap+quic URI parsing follows the transport support check. */
+static void
+t_parse_quic_uri(void) {
+  char teststr[] = "coap+quic://quic.example/resource?mode=fast";
+  coap_uri_t uri;
+  int result;
+
+  result = coap_split_uri((uint8_t *)teststr, strlen(teststr), &uri);
+  if (!coap_quic_is_supported()) {
+    CU_ASSERT(result < 0);
+  } else {
+    CU_ASSERT(result == 0);
+  }
+  if (result == 0) {
+    CU_ASSERT(uri.scheme == COAP_URI_SCHEME_COAP_QUIC);
+    CU_ASSERT(uri.host.length == 12);
+    CU_ASSERT_NSTRING_EQUAL(uri.host.s, "quic.example", 12);
+    CU_ASSERT(uri.port == COAPS_DEFAULT_PORT);
+    CU_ASSERT(uri.path.length == 8);
+    CU_ASSERT_NSTRING_EQUAL(uri.path.s, "resource", 8);
+    CU_ASSERT(uri.query.length == 9);
+    CU_ASSERT_NSTRING_EQUAL(uri.query.s, "mode=fast", 9);
+  }
+}
+
+static void
+t_parse_quic_uri_variants(void) {
+  char teststr[] = "coap+quic://[::1]:61616/";
+  coap_uri_t uri;
+  int result;
+
+  result = coap_split_uri((uint8_t *)teststr, strlen(teststr), &uri);
+  if (!coap_quic_is_supported()) {
+    CU_ASSERT(result < 0);
+  } else {
+    CU_ASSERT(result == 0);
+  }
+  if (result == 0) {
+    CU_ASSERT(uri.scheme == COAP_URI_SCHEME_COAP_QUIC);
+    CU_ASSERT(uri.host.length == 3);
+    CU_ASSERT_NSTRING_EQUAL(uri.host.s, "::1", 3);
+    CU_ASSERT(uri.port == 61616);
+    CU_ASSERT(uri.path.length == 0);
+    CU_ASSERT(uri.query.length == 0);
+  }
+}
+
 CU_pSuite
 t_init_uri_tests(void) {
   CU_pSuite suite;
@@ -1096,6 +1143,8 @@ t_init_uri_tests(void) {
   URI_TEST(suite, t_parse_uri31);
   URI_TEST(suite, t_parse_uri32);
   URI_TEST(suite, t_parse_uri33);
+  URI_TEST(suite, t_parse_quic_uri);
+  URI_TEST(suite, t_parse_quic_uri_variants);
 
   return suite;
 }
