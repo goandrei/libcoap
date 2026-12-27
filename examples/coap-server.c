@@ -124,6 +124,7 @@ static int echo_back = 0;
 static uint32_t csm_max_message_size = 0;
 static size_t extended_token_size = COAP_TOKEN_DEFAULT_MAX;
 static coap_proto_t use_unix_proto = COAP_PROTO_NONE;
+static int quic_only = 0;
 static int enable_ws = 0;
 static int ws_port = 80;
 static int wss_port = 443;
@@ -1564,7 +1565,7 @@ usage(const char *program, const char *version) {
           "\t\t[-q tls_engine_conf_file] [-r] [-v num] [-w [port][,secure_port]]\n"
           "\t\t[-A address] [-E oscore_conf_file[,seq_file]] [-G group_if]\n"
           "\t\t[-L value] [-N] [-P scheme://address[:port],[name1[,name2..]]]\n"
-          "\t\t[-T max_token_size] [-U type] [-V num] [-X size]\n"
+          "\t\t[-T max_token_size] [-U type] [-V num] [-X size] [-Q]\n"
           "\t\t[[-h hint] [-i match_identity_file] [-k key]\n"
           "\t\t[-s match_psk_sni_file] [-u user] [-2]]\n"
           "\t\t[[-c certfile] [-j keyfile] [-m] [-n] [-C cafile]\n"
@@ -1643,6 +1644,7 @@ usage(const char *program, const char *version) {
           "\t       \t\tcoap+ws, and coaps+ws. http(s) is not currently supported.\n"
           "\t       \t\tThis option can be repeated to provide multiple upstream\n"
           "\t       \t\tservers that are round-robin load balanced\n"
+          "\t-Q\t\tListen for QUIC only (requires certificate and key)\n"
           "\t-T max_token_length\tSet the maximum token length (8-65804)\n"
           "\t-U type\t\tTreat address defined by -A as a Unix socket address.\n"
           "\t       \t\ttype is 'coap', 'coaps', 'coap+tcp' or 'coaps+tcp'\n"
@@ -1773,6 +1775,14 @@ get_context(const char *node, const char *port) {
   scheme_hint_bits =
       coap_get_available_scheme_hint_bits(cert_file != NULL || key_defined != 0,
                                           enable_ws, use_unix_proto);
+  if (quic_only) {
+    if (!coap_quic_is_supported() || !coap_quic_server_is_supported()) {
+      coap_log_err("QUIC support is not available\n");
+      coap_free_context(ctx);
+      return NULL;
+    }
+    scheme_hint_bits = 1 << COAP_URI_SCHEME_COAP_QUIC;
+  }
   info_list = coap_resolve_address_info(node ? &local : NULL, u_s_port, s_port,
                                         ws_port, wss_port,
                                         AI_PASSIVE | AI_NUMERICHOST,
@@ -2332,7 +2342,7 @@ main(int argc, char **argv) {
   clock_offset = time(NULL);
 
   while ((opt = getopt(argc, argv,
-                       "a:b:c:d:ef:g:h:i:j:k:l:mnp:q:rs:tu:v:w:A:C:E:G:J:L:M:NP:R:S:T:U:V:X:2")) != -1) {
+                       "a:b:c:d:ef:g:h:i:j:k:l:mnp:q:rs:tu:v:w:A:C:E:G:J:L:M:NP:QR:S:T:U:V:X:2")) != -1) {
     switch (opt) {
 #ifndef _WIN32
     case 'a':
@@ -2440,6 +2450,9 @@ main(int argc, char **argv) {
       break;
     case 'p' :
       port_str = optarg;
+      break;
+    case 'Q':
+      quic_only = 1;
       break;
     case 'P':
       if (!coap_proxy_is_supported()) {

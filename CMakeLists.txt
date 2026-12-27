@@ -653,17 +653,29 @@ if(ENABLE_QUIC)
   pkg_check_modules(NGTCP2_CRYPTO_WOLFSSL REQUIRED IMPORTED_TARGET libngtcp2_crypto_wolfssl)
   pkg_check_modules(WOLFSSL_QUIC REQUIRED IMPORTED_TARGET wolfssl)
   include(CheckCSourceCompiles)
-  set(CMAKE_REQUIRED_INCLUDES ${WOLFSSL_QUIC_INCLUDE_DIRS})
+  # CMAKE_REQUIRED_INCLUDES becomes -isystem on some platforms, where an
+  # earlier /usr/local/include/wolfssl can otherwise win include lookup.
+  # Force the headers belonging to the pkg-config-selected library first.
+  set(CMAKE_REQUIRED_FLAGS
+    "-include ${WOLFSSL_QUIC_INCLUDEDIR}/wolfssl/options.h -include ${WOLFSSL_QUIC_INCLUDEDIR}/wolfssl/ssl.h -include ${WOLFSSL_QUIC_INCLUDEDIR}/wolfssl/quic.h")
   set(CMAKE_REQUIRED_LIBRARIES PkgConfig::WOLFSSL_QUIC)
   check_c_source_compiles("#include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 #include <wolfssl/quic.h>
 int main(void) { WOLFSSL *ssl = 0; return wolfSSL_is_quic(ssl); }"
     COAP_WOLFSSL_HAS_QUIC_API)
+  check_c_source_compiles("#include <wolfssl/options.h>
+#include <wolfssl/ssl.h>
+int main(void) { WOLFSSL *ssl = 0; return wolfSSL_check_ip_address(ssl, \"127.0.0.1\"); }"
+    COAP_WOLFSSL_HAS_IP_CHECK_API)
   unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_FLAGS)
   unset(CMAKE_REQUIRED_LIBRARIES)
   if(NOT COAP_WOLFSSL_HAS_QUIC_API)
     message(FATAL_ERROR "ENABLE_QUIC requires wolfSSL built with its QUIC API")
+  endif()
+  if(NOT COAP_WOLFSSL_HAS_IP_CHECK_API)
+    message(FATAL_ERROR "ENABLE_QUIC requires wolfSSL with wolfSSL_check_ip_address() for IP certificate verification; check that the wolfSSL headers and library come from the same installation")
   endif()
   set(COAP_WITH_NGTCP2 1)
 endif()
@@ -855,6 +867,11 @@ target_link_libraries(
          $<$<BOOL:${COAP_WITH_LIBWOLFSSL}>:${WOLFSSL_LIBRARY}>
          $<$<BOOL:${MINGW}>:ws2_32>)
 if(ENABLE_QUIC)
+  # PkgConfig imported targets add wolfSSL's prefix as a system include path.
+  # On some platforms /usr/local/include is searched before -isystem paths,
+  # so put the selected wolfSSL headers on the normal include path explicitly.
+  target_include_directories(${COAP_LIBRARY_NAME} BEFORE PRIVATE
+                             ${WOLFSSL_QUIC_INCLUDE_DIRS})
   target_link_libraries(${COAP_LIBRARY_NAME} PUBLIC
                         PkgConfig::NGTCP2
                         PkgConfig::NGTCP2_CRYPTO_WOLFSSL
